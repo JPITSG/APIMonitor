@@ -77,6 +77,34 @@ class FixedFrameTests(unittest.TestCase):
         self.assertGreaterEqual(SOURCE.count('FixedFrameSetPos(' + DIALOG + ', &' + FRAME), 1)
         self.assertIn('FixedFrameSetPos(hwnd, &' + FRAME, proc)
 
+    def test_dialog_size_uses_the_window_dpi(self):
+        # Compiled: scaling, centering and keeping inside the work area.
+        with tempfile.TemporaryDirectory(prefix='apimonitor-place-') as directory:
+            path = Path(directory)
+            (path / 'place.c').write_text(PLACE_PREFIX + function('PlaceDialog') + PLACE_SCENARIO)
+            subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                            str(path / 'place.c'), '-o', str(path / 'place')], check=True)
+            subprocess.run([str(path / 'place')], check=True, timeout=10)
+        # The system DPI (a screen DC) is fixed at sign-in and can be stale.
+        self.assertNotIn('GetWindowDpi(NULL)', SOURCE)
+        show = function('ShowWebViewDialog')
+        creation = show.index(DIALOG + ' = CreateWindowExW(')
+        self.assertIn('g_webviewDesignWidth = width;', show[:creation])
+        self.assertIn('PlaceDialog(&workArea, width, height, 96)', show[:creation])
+        rest = show[creation:]
+        scaled = rest.index('place = PlaceDialog(&workArea, width, height, GetWindowDpi(' + DIALOG + '));')
+        applied = rest.index('\n    FixedFrameSetPos(' + DIALOG + ', &' + FRAME + ', place.left, place.top,')
+        self.assertLess(rest.index('FixedFrameInit('), scaled)
+        self.assertLess(scaled, applied)
+        self.assertLess(applied, rest.index('SetTimer(' + DIALOG + ', ID_TIMER_WEBVIEW_SHOW_FALLBACK'))
+        self.assertNotIn('SWP_SHOWWINDOW', rest[applied:rest.index(';', applied)])
+        resize = SOURCE[SOURCE.index('strcmp(action, "resize")'):]
+        resize = resize[:resize.index('webview_sync_controller_bounds();')]
+        self.assertIn('int dpi = (int)GetWindowDpi(' + DIALOG + ');', resize)
+        self.assertIn('int physicalHeight = MulDiv(contentHeight, dpi, 96);', resize)
+        self.assertIn('int windowW = MulDiv(g_webviewDesignWidth, dpi, 96);', resize)
+        self.assertNotIn('windowRect.right - windowRect.left', resize)
+
     def test_no_text_box_can_grow_the_dialog(self):
         # Content-driven sizing would follow a dragged text box's grip.
         for path in sorted((ROOT / 'assets' / 'src').rglob('*')):
@@ -298,6 +326,40 @@ int main(void) {
     assert(result == -99 && size.cx == 0 && size.cy == 0);
     track(&size, 136, 39, FALSE);
     assert(!FixedFrameMessage(window, WM_CLOSE, 0, 0, &size, &result));
+    return 0;
+}
+'''
+
+PLACE_PREFIX = r'''
+#include <assert.h>
+typedef unsigned int UINT;
+typedef long LONG;
+typedef struct { LONG left, top, right, bottom; } RECT;
+static int MulDiv(int number, int numerator, int denominator) {
+    long long product = (long long)number * numerator;
+    return (int)((product + (product >= 0 ? denominator : -denominator) / 2) / denominator);
+}
+'''
+
+PLACE_SCENARIO = r'''
+static void expect(RECT rect, LONG left, LONG top, LONG width, LONG height) {
+    assert(rect.left == left && rect.top == top);
+    assert(rect.right - rect.left == width && rect.bottom - rect.top == height);
+}
+
+int main(void) {
+    RECT primary = {0, 0, 1920, 1040};  /* 1080p with a 40 px taskbar */
+    /* The configuration dialog's 480 x 380 design at 100%, 150% and 200%. */
+    expect(PlaceDialog(&primary, 480, 380, 96), 720, 330, 480, 380);
+    expect(PlaceDialog(&primary, 480, 380, 144), 600, 235, 720, 570);
+    expect(PlaceDialog(&primary, 480, 380, 192), 480, 140, 960, 760);
+    /* A work area that does not start at the origin (taskbar on the left). */
+    RECT left = {62, 0, 1920, 1080};
+    expect(PlaceDialog(&left, 700, 500, 96), 641, 290, 700, 500);
+    /* Never larger than the work area, and still inside it. */
+    RECT small = {0, 0, 800, 600};
+    expect(PlaceDialog(&small, 700, 500, 192), 0, 0, 800, 600);
+    expect(PlaceDialog(&small, 480, 380, 120), 100, 62, 600, 475);  /* 62.5 rounds down */
     return 0;
 }
 '''

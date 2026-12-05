@@ -17,7 +17,9 @@ the production frame handling against stubbed window calls: the Close-only
 title bar and system menu, edge and corner drags, the Size and Maximize
 commands, and the track size pinned to the size the app chose (which also stops
 Snap). It then checks that the dialog is created with that frame and that every
-place the app sizes it pins the size first.
+place the app sizes it pins the size first. It also checks that the dialog is
+sized at its own window's DPI, never at the system DPI fixed at sign-in, which
+can be stale after a Remote Desktop reconnect.
 
 These checks do not verify Windows WebView2, UAC, executable replacement, or
 process restart behavior on Windows.

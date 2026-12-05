@@ -400,6 +400,7 @@ static ICoreWebView2 *g_webviewView = NULL;
 static char g_pendingView[16] = "";
 static BOOL g_webviewWindowShown = FALSE;
 static SIZE g_webviewFrameSize = {0, 0};
+static int g_webviewDesignWidth = 0;  // Outer width of the open dialog in CSS pixels
 static BOOL g_configViewReady = FALSE;
 static BOOL g_configCloseApproved = FALSE;
 static BOOL g_updateConfirmationPending = FALSE;
@@ -2358,6 +2359,27 @@ static void FixedFrameInit(HWND hwnd, SIZE *size) {
     }
 }
 
+// The dialogs are designed in CSS pixels (96 DPI). Their windows are Per-Monitor
+// V2 aware, so physical sizes must use the DPI of the window's own monitor. A
+// screen DC reports the system DPI instead, which is fixed at sign-in: after a
+// Remote Desktop reconnect from a display with other scaling, or on a second
+// monitor, it can be twice the real DPI. Returns the window rectangle, centered
+// in the work area and kept inside it.
+static RECT PlaceDialog(const RECT *workArea, int cssWidth, int cssHeight, UINT dpi) {
+    int width = MulDiv(cssWidth, (int)dpi, 96);
+    int height = MulDiv(cssHeight, (int)dpi, 96);
+    int workW = workArea->right - workArea->left;
+    int workH = workArea->bottom - workArea->top;
+    if (width > workW) width = workW;
+    if (height > workH) height = workH;
+    RECT rect;
+    rect.left = workArea->left + (workW - width) / 2;
+    rect.top = workArea->top + (workH - height) / 2;
+    rect.right = rect.left + width;
+    rect.bottom = rect.top + height;
+    return rect;
+}
+
 // SetWindowPos for the app's own sizing: the new size is pinned first, so
 // the track limits admit exactly it.
 static BOOL FixedFrameSetPos(HWND hwnd, SIZE *size, int x, int y, int width,
@@ -4273,14 +4295,16 @@ static HRESULT STDMETHODCALLTYPE MsgReceived_Invoke(ICoreWebView2WebMessageRecei
         // Content-driven sizing must not fight a maximized or minimized window.
         if (contentHeight > 0 && g_webviewHwnd &&
             !IsZoomed(g_webviewHwnd) && !IsIconic(g_webviewHwnd)) {
-            int physicalHeight = MulDiv(
-                contentHeight, (int)GetWindowDpi(g_webviewHwnd), 96);
+            int dpi = (int)GetWindowDpi(g_webviewHwnd);
+            int physicalHeight = MulDiv(contentHeight, dpi, 96);
             RECT clientRect = {0}, windowRect = {0};
             GetClientRect(g_webviewHwnd, &clientRect);
             GetWindowRect(g_webviewHwnd, &windowRect);
             int chromeH = (windowRect.bottom - windowRect.top) - (clientRect.bottom - clientRect.top);
             int newWindowH = physicalHeight + chromeH;
-            int windowW = windowRect.right - windowRect.left;
+            // The width follows the window's DPI too, so it can never be left
+            // at a size meant for another DPI.
+            int windowW = MulDiv(g_webviewDesignWidth, dpi, 96);
 
             // Keep the dialog centered and inside its monitor's work area.
             MONITORINFO mi = {0};
@@ -4463,26 +4487,19 @@ static void ShowWebViewDialog(const char* view, int width, int height) {
     const wchar_t *title = L"Configuration";
     if (strcmp(view, "history") == 0) title = L"Status Change History";
 
-    // Scale the CSS-sized initial dimensions to physical pixels and center the
-    // hidden window in the primary monitor's usable work area.
+    // Create the hidden window centered in the primary monitor's usable work
+    // area, then give it its physical size at the DPI that monitor really has.
     RECT workArea = {
         0, 0, GetSystemMetrics(SM_CXSCREEN),
         GetSystemMetrics(SM_CYSCREEN)
     };
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workArea, 0);
-    int dpi = (int)GetWindowDpi(NULL);
-    width = MulDiv(width, dpi, 96);
-    height = MulDiv(height, dpi, 96);
-    int workW = workArea.right - workArea.left;
-    int workH = workArea.bottom - workArea.top;
-    if (width > workW) width = workW;
-    if (height > workH) height = workH;
-    int posX = workArea.left + (workW - width) / 2;
-    int posY = workArea.top + (workH - height) / 2;
+    g_webviewDesignWidth = width;
+    RECT place = PlaceDialog(&workArea, width, height, 96);
 
     g_webviewHwnd = CreateWindowExW(0, L"APIMonitorWebViewWnd", title,
         FIXED_FRAME_STYLE,
-        posX, posY, width, height,
+        place.left, place.top, place.right - place.left, place.bottom - place.top,
         NULL, NULL, g_hInstance, NULL);
 
     if (!g_webviewHwnd) {
@@ -4490,6 +4507,10 @@ static void ShowWebViewDialog(const char* view, int width, int height) {
         return;
     }
     FixedFrameInit(g_webviewHwnd, &g_webviewFrameSize);
+    place = PlaceDialog(&workArea, width, height, GetWindowDpi(g_webviewHwnd));
+    FixedFrameSetPos(g_webviewHwnd, &g_webviewFrameSize, place.left, place.top,
+                     place.right - place.left, place.bottom - place.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
     g_webviewWindowShown = FALSE;
     SetTimer(g_webviewHwnd, ID_TIMER_WEBVIEW_SHOW_FALLBACK, WEBVIEW_SHOW_FALLBACK_DELAY_MS, NULL);
 
